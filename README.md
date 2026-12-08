@@ -1,0 +1,155 @@
+asbak
+=====
+
+Mini TAR-PigZ backup program for your home dir, running in the TTY.
+
+Two panels, a task queue and a live view of what *tar* is doing.  
+Works via SSH too. *tmux* is your friend.
+
+    ┌─ ~ ──────────────────── MB ─┐┌─ Tasks (3) ──────────────────────────────────┐
+    │ ..                          ││Target: /media/BACKUP/BAK_2026_12_07 free 298G│
+    │ .cache/               44983 ││Prefix: LolSys_            → LolSys_<name>.tgz│
+    │ .config/                 <1 ││──────────────────────────────────────────────│
+    │*Documents/              616 ││ 1 ✔ LolSys_INSTALL.tgz  ← ~/INSTALL 1.3G→780M│
+    │ INSTALL/               1304 ││ 2 ▶ LolSys_dotcache.tgz  ← ~/.cache     43.9G│
+    │ .local/               97499 ││ 3 · LolSys_dotlocal.tgz  ← ~/.local     95.2G│
+    └──────────────── Σ 144402 MB ┘└──────────────────────────────────────────────┘
+    ┌─ Live ──────────────────────────────────────────────────────────────────────┐
+    │.cache/some/file                                                             │
+    │.cache/some/other/file                                                       │
+    └─────────────────────────────────────────────────────────────────────────────┘
+
+ASCII all the things; also available in Color DeLuxe [tm].
+
+
+Reviews:
+
+> The only drawback is that tar is actually still a thing. -- source known
+
+
+---
+## Why
+
+Because typing
+
+    tar -I pigz -cvf BakDingens_home_dotcache.tgz .cache
+
+over and over again is no fun.
+
+
+---
+## Requirements
+
+  - Linux (or anything else with GNU tar)
+  - Python 3.9+
+  - pigz
+
+No additional Python libraries required.
+
+
+---
+## Usage
+
+Make it executable, copy it to wherever your PATH points to and start it:
+
+    chmod +x asbak
+    cp asbak ~/bin
+    asbak
+
+Mark some directories with SPACE, press "a" to add them as tasks and "s" to start.  
+The tasks are then processed from top to bottom. New ones can be added at any time.
+
+### Everywhere
+
+    Tab             : switch panel
+    s, F5           : start
+    x               : abort the running task and stop the queue
+    q, F10          : quit
+
+### Left Panel, Files
+
+    Enter, Right    : enter directory
+    Left, Backspace : one directory up
+    Space, Ins      : mark
+    a               : add one task per marked entry
+    A               : add all marked entries as a single task (one archive)
+    z               : use the current directory as target
+    R               : recalculate sizes
+    .               : show or hide hidden files
+    ~               : go home
+
+### Right Panel, Tasks
+
+    Enter           : select target directory; edit prefix or task name
+    e               : edit as text; the target may contain %Y, %m, %d, ...
+    d, Del          : delete task
+    K, J            : move task up or down
+    r               : redo task
+    C               : clean up; remove all finished tasks
+
+### Restore
+
+Not built-in, you will need to do this manually:
+
+    tar -I pigz -xvf MySupercomputer_Documents.tgz -C <TARGET_DIR>
+
+
+---
+## Notes
+
+  - The settings are stored in "~/.config/asbak.json".  
+    If there are none yet, the current directory is used as target for the backup.
+    Also, the prefix, by default, the name of your machine, will be stored.
+
+    Example for a disk that was mounted via udisksctl, when you start asbak inside ```/run/media/YourName/BACKUP```:
+
+         {
+           "target": "/run/media/YourName/BACKUP/BAK_%Y_%m_%d",
+           "prefix": "YourComputerName_",
+           "ext": ".tgz",
+           "compressor": "pigz",
+           "start_dir": "~",
+           "show_hidden": true,
+           "date_subdir": true
+         }
+    
+  - The target stored in the config always wins, no matter where asbak was started.  
+    If that one isn't available, e.g. because the disk is not mounted, the current directory
+    is used instead, but only until you quit. The config remains unchanged.  
+    Selecting another target, either with "z", "e" or via the selector, overwrites the stored one.
+
+  - While running, archives are named ".part". They're only renamed if tar succeeded,
+    so a failed backup won't kill an already existing one.
+
+  - Symlinks are stored as links, sockets are skipped.
+  
+  - The progress bar advances per file. It's not stuck, your file is just huge. #sorrynotsorry
+
+
+> Lost SSH connections will stop the queue. Better start it in tmux:
+
+    tmux new -s bak asbak
+
+
+---
+## NEWS
+
+### CHANGES 2026/12/XX
+    - initial version
+    - added directory sizes
+    - added target directory selector
+    - translated everything to English
+
+
+---
+## TODO
+    - verify archives
+    - password protection
+    - ASCII fallback for terminals without UTF-8; might be a real issue (not having this)
+    - jump to directories by their first letter
+    - exclude files or directories (maybe)
+
+
+---
+Have fun  
+FMMT666(ASkr)

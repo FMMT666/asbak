@@ -1,0 +1,1408 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+
+
+# asbak
+# =====
+#
+# Mini TAR-PigZ backup program for your home dir, running in the TTY.
+#
+#
+# FMMT666/ASkr, 2026/12
+#
+#
+# Akki's Special Unicode Character Collection Copy Area
+#   · ▶ ✔ ✘ ■ … – ─ → ← █ ░ ↑ ↓ │ ● Σ
+#
+#
+# This code uses t̶a̶b̶s̶ ähh, spaces. Best viewed with f̶o̶u̶r̶ ̶o̶f̶ ̶t̶h̶e̶m̶ open eyes (O_O )
+#
+
+
+import collections
+import curses
+import datetime
+import json
+import locale
+import os
+import shlex
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import threading
+import time
+
+
+VERSION = 1.0
+
+
+HOME = os.path.expanduser("~")
+CONF = os.path.join(HOME, ".config", "asbak.json")
+DEFAULTS = {
+    "target"     : None,            # None -> start in the current dir
+    "prefix"     : os.uname().nodename.split(".")[0] + "_",   # name of the machine
+    "ext"        : ".tgz",
+    "compressor" : "pigz",
+    "start_dir"  : "~",
+    "show_hidden": True,
+    "date_subdir": True,
+} # END DEFAULT
+
+
+SUBDIR = "BAK_%Y_%m_%d"
+SYM    = {"wait" : "·",
+          "run"  : "▶",
+          "ok"   : "✔",
+          "warn" : "!",
+          "err"  : "✘",
+          "abort": "■"
+} # END sym
+
+
+
+
+#---------------------------------------------------------------------------------------------------------------------
+# variable, comparable and human-readable units (unlike this du -h ... cräp)
+def Human(n):
+    if n is None:
+        return "…"
+    for u in ("B", "K", "M", "G", "T"):
+        # needs testing
+        if abs(n) < 1024 or u == "T":
+            return f"{n:.0f}{u}" if u == "B" else f"{n:.1f}{u}"
+        n /= 1024
+
+
+#---------------------------------------------------------------------------------------------------------------------
+# create a nice, variable timer; either HMS or M
+def HMS(sec):
+    sec = int( max(0, sec) )
+    h, r = divmod(sec, 3600)
+    m, s = divmod(r, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
+
+
+#---------------------------------------------------------------------------------------------------------------------
+def Short(p):
+    return "~" + p[len(HOME):] if p == HOME or p.startswith(HOME + "/") else p
+
+
+#---------------------------------------------------------------------------------------------------------------------
+def Clean(s):
+    return "".join(c if c.isprintable() else "?" for c in s)
+
+
+#---------------------------------------------------------------------------------------------------------------------
+def MB(n):
+    # always MBs for better comparison
+    if n is None:
+        # works on my system [tm]
+        return "…"
+    if 0 < n < 512 * 1024:
+        return "<1"
+    return f"{n / 1048576:.0f}"
+
+
+#---------------------------------------------------------------------------------------------------------------------
+class _Abort(Exception):
+    pass
+
+
+#---------------------------------------------------------------------------------------------------------------------
+def AutoName(paths):
+    parts = []
+    for p in paths:
+        p = p.rstrip("/") or "/"
+        if p == HOME:
+            b = "home"
+        elif p == "/":
+            b = "root"
+        else:
+            b = os.path.basename(p)
+            if b.startswith("."):
+                b = "dot" + b[1:]
+        parts.append(b)
+    n = "+".join(parts)
+    if len(n) > 40:
+        n = f"{parts[0]}+{len(parts) - 1}more"
+    return "".join( c if ( c.isalnum() or c in "+-_." ) else "_" for c in n )
+
+
+######################################################################################################################
+### class Task
+###
+######################################################################################################################
+class Task:
+
+    #-----------------------------------------------------------------------------------------------------------------
+    def __init__( self, sources, name ):
+        self.sources     = sources
+        self.name        = name
+        self.status      = "wait"
+        self.rc          = None
+        self.total_bytes = None
+        self.total_files = None
+        self.done_bytes  = 0
+        self.done_files  = 0
+        self.outfile     = None
+        self.started     = None
+        self.ended       = None
+        self.cancel_scan = False
+        threading.Thread(target=self._Scan, daemon=True).start()
+
+
+    #-----------------------------------------------------------------------------------------------------------------
+    def _Scan(self):
+        tb, tf = 0, 0
+        
+        for src in self.sources:
+            try:
+                st = os.lstat(src)
+            except OSError:
+                continue
+                
+            tf += 1
+            if stat.S_ISREG(st.st_mode):
+                tb += st.st_size
+                
+            if not stat.S_ISDIR(st.st_mode):
+                continue
+                
+            for root, dirs, files in os.walk(src, onerror=lambda e: None):
+            
+                if self.cancel_scan:
+                    return
+                    
+                tf += len(dirs) + len(files)
+                for f in files:
+                    try:
+                        st = os.lstat(os.path.join(root, f))
+                        if stat.S_ISREG(st.st_mode):
+                            tb += st.st_size
+                    except OSError:
+                        pass
+                        
+        self.total_bytes, self.total_files = tb, tf
+
+
+######################################################################################################################
+### class App
+###
+######################################################################################################################
+class App:
+
+    #-----------------------------------------------------------------------------------------------------------------
+    def __init__( self, scr ):
+        self.scr = scr
+        self.cfg = dict(DEFAULTS)
+        cfg_ok = False
+        
+        try:
+            with open(CONF) as f:
+                self.cfg.update( json.load(f) )
+            cfg_ok = True
+        except (OSError, ValueError):
+            pass
+            
+        here = os.path.join(os.getcwd(), SUBDIR)
+        self.target = self.cfg.get("target")
+        startmsg = ""
+        
+        if not cfg_ok or not self.target:
+            # no or broken config: use the current dir and save it
+            self.target = self.cfg["target"] = here
+            self.SaveCfg()
+            startmsg = f"Target = current directory, saved in {Short(CONF)}"
+        elif not os.path.isdir(self.TargetBase()):
+            # saved target not available (disk not mounted?): only for this session
+            startmsg = f"Saved target missing ({Short(self.TargetBase())}) – using current directory"
+            self.target = here
+            
+        self.cwd = os.path.realpath(os.path.expanduser(self.cfg["start_dir"]))
+        self.show_hidden = self.cfg["show_hidden"]
+        self.entries     = []
+        self.lcur        = self.ltop = 0
+        self.marks       = []            # abs paths, in the order they were marked
+        self.tasks       = []
+        self.rcur        = 0             # 0=target 1=prefix 2..=tasks
+        self.rtop        = 0
+        self.focus       = "L"
+        self.log         = collections.deque(maxlen=3000)
+        self.lock        = threading.Lock()
+        self.msg         = ""
+        self.msg_t       = 0
+        self.edit        = None          # dict(kind, buf, pos, task)
+        self.confirm     = None          # (question, callback)
+        self.picker      = None          # directory picker overlay
+        self.cursor_at   = None          # (y, x) of the visible input cursor
+        self.proc        = None
+        self.running     = False
+        self.stop_req    = False
+        self.sizes       = {}            # abs path -> bytes (files immediately, dirs in the background)
+        self.size_gen    = 0
+        self.size_todo   = []
+        self.size_ev     = threading.Event() # TODO: needs check
+        
+        # actually experimenting, but looks good
+        threading.stack_size(64 * 1024 * 1024)
+        threading.Thread(target=self._Sizer, daemon=True).start()
+        self.ReadDir()
+        if startmsg:
+            self.Say(startmsg)
+            self.msg_t += 4
+
+    #-----------------------------------------------------------------------------------------------------------------
+    def _Sizer(self):
+        while True:
+            self.size_ev.wait()
+            self.size_ev.clear()
+
+            gen, todo = self.size_gen, list(self.size_todo)
+
+            try:
+                for path in todo:
+                    try:
+                        dev = os.lstat(path).st_dev
+                    except OSError:
+                        self.sizes[path] = 0
+                        continue
+                    self._DU(path, gen, dev)
+            except _Abort:
+                pass
+
+
+    #-----------------------------------------------------------------------------------------------------------------
+    def _DU(self, path, gen, dev):
+        if path in self.sizes:
+            return self.sizes[path]
+        total = 0
+        
+        try:
+            it = os.scandir(path)
+        except OSError:
+            self.sizes[path] = 0
+            return 0
+            
+        with it:
+            for e in it:
+                if self.size_gen != gen:
+                    raise _Abort
+                try:
+                    st = e.stat(follow_symlinks=False)
+                    if stat.S_ISDIR(st.st_mode):
+                        if st.st_dev == dev:          # like du -x: skip other file systems
+                            total += self._DU(e.path, gen, dev)
+                    else:
+                        total += st.st_size
+                except OSError:
+                    pass
+                    
+        self.sizes[path] = total
+        return total
+
+
+    #-----------------------------------------------------------------------------------------------------------------
+    def QueueSizes(self, force=False):
+        if force:
+            pre = self.cwd.rstrip("/") + "/"
+            for k in [k for k in self.sizes if k.startswith(pre)]:
+                del self.sizes[k]
+                
+        self.size_gen += 1
+        self.size_todo = [ os.path.join(self.cwd, n)    for n, isdir, islink  in    self.entries   if   isdir  and  n != ".." ]
+        self.size_ev.set()
+
+
+    #-----------------------------------------------------------------------------------------------------------------
+    def DirTotal(self):
+        tot = 0
+        for n, _, _ in self.entries:
+            if n == "..":
+                continue
+            v = self.sizes.get(os.path.join(self.cwd, n))
+            if v is None:
+                return None
+            tot += v
+        return tot
+
+
+    #-----------------------------------------------------------------------------------------------------------------
+    def SaveCfg(self):
+        try:
+            os.makedirs(os.path.dirname(CONF), exist_ok=True)
+            with open(CONF, "w") as f:
+                json.dump(self.cfg, f, indent=2)
+        except OSError:
+            pass
+
+
+    #-----------------------------------------------------------------------------------------------------------------
+    def TargetDir(self):
+        return os.path.expanduser(  datetime.datetime.now().strftime( self.target )  )
+
+
+    #-----------------------------------------------------------------------------------------------------------------
+    def TargetBase(self):
+        return os.path.dirname( self.TargetDir().rstrip("/") ) or "/"
+
+
+    #-----------------------------------------------------------------------------------------------------------------
+    def TargetState(self):
+        if os.path.isdir(self.TargetDir()):
+            return "ok"
+        return "new" if os.path.isdir( self.TargetBase() ) else "missing"
+
+
+    #-----------------------------------------------------------------------------------------------------------------
+    def SetTarget(self, t):
+        self.target = self.cfg["target"] = t
+        self.SaveCfg()
+
+
+    #-----------------------------------------------------------------------------------------------------------------
+    def OutPath(self, t):
+        return os.path.join(self.TargetDir(), self.cfg["prefix"] + t.name + self.cfg["ext"])
+
+
+    #-----------------------------------------------------------------------------------------------------------------
+    def FreeSpace(self):
+        p = self.TargetDir()
+        while p and not os.path.exists(p):
+            p = os.path.dirname(p)
+        try:
+            return shutil.disk_usage(p or "/").free
+        except OSError:
+            return None
+
+
+    #-----------------------------------------------------------------------------------------------------------------
+    def Say(self, m):
+        self.msg, self.msg_t = m, time.time()
+
+
+    #-----------------------------------------------------------------------------------------------------------------
+    def AddLog(self, kind, text):
+        with self.lock:
+            self.log.append((kind, Clean(text)))
+
+    #-----------------------------------------------------------------------------------------------------------------
+    def ReadDir(self, select=None):
+        try:
+            it = list(os.scandir(self.cwd))
+        except OSError as e:
+            self.Say(f"Error: {e.strerror}")
+            it = []
+        ents = []
+        
+        for e in it:
+            if not self.show_hidden and e.name.startswith("."):
+                continue
+            try:
+                isdir = e.is_dir(follow_symlinks=False)
+                islink = e.is_symlink()
+                if not isdir:
+                    self.sizes[e.path] = e.stat(follow_symlinks=False).st_size
+            except OSError:
+                isdir = islink = False
+            ents.append((e.name, isdir, islink))
+            
+        ents.sort(key=lambda x: (not x[1], x[0].lower().lstrip(".")))
+        
+        if self.cwd != "/":
+            ents.insert(0, ("..", True, False))
+            
+        self.entries = ents
+        self.lcur = self.ltop = 0
+        self.QueueSizes()
+        
+        if select:
+            for i, e in enumerate(ents):
+                if e[0] == select:
+                    self.lcur = i
+                    break
+
+
+    #-----------------------------------------------------------------------------------------------------------------
+    def AddTasks(self, combined):
+        sel = list(self.marks)
+
+        if not sel:
+            if not self.entries or self.entries[self.lcur][0] == "..":
+                self.Say("Nothing marked.")
+                return
+            sel = [os.path.join(self.cwd, self.entries[self.lcur][0])]
+            
+        groups = [sel] if combined else [[p] for p in sel]
+        for g in groups:
+            self.tasks.append(Task(g, self.Unique(AutoName(g))))
+        self.marks.clear()
+        self.Say(f"{len(groups)} task(s) added.")
+
+
+    #-----------------------------------------------------------------------------------------------------------------
+    def Unique(self, name, skip=None):
+        used = {t.name for t in self.tasks if t is not skip and t.status in ("wait", "run")}
+        n, i = name, 2
+        while n in used:
+            n, i = f"{name}_{i}", i + 1
+        return n
+
+
+    #-----------------------------------------------------------------------------------------------------------------
+    def TarCmd(self, t, out):
+        cmd = ["tar", "-I", self.cfg["compressor"], "--quoting-style=literal", "-cvf", out]
+        for s in t.sources:
+            s = s.rstrip("/") or "/"
+            if s == "/":
+                cmd += ["-C", "/", "."]
+            else:
+                cmd += ["-C", os.path.dirname(s), os.path.basename(s)]
+        return cmd
+
+
+    #-----------------------------------------------------------------------------------------------------------------
+    def StartQueue(self):
+        if self.running:
+            self.Say("Already running – new tasks are picked up automatically.")
+            return
+            
+        todo = [t for t in self.tasks if t.status == "wait"]
+        
+        if not todo:
+            self.Say("No waiting tasks.")
+            return
+            
+        if self.TargetState() == "missing":
+            self.Say(f"Target directory {Short(self.TargetBase())} does not exist – disk mounted?")
+            return
+            
+        exist = [t for t in todo if os.path.exists(self.OutPath(t))]
+        
+        if exist:
+            self.confirm = (f"{len(exist)} target file(s) already exist. Overwrite? (y/n)",
+                            self._Launch)
+        else:
+            self._Launch()
+
+
+    #-----------------------------------------------------------------------------------------------------------------
+    def _Launch(self):
+        self.running, self.stop_req = True, False
+        threading.Thread(target=self._Runner, daemon=True).start()
+
+
+    #-----------------------------------------------------------------------------------------------------------------
+    def _Runner(self):
+        try:
+            while not self.stop_req:
+                t = next((t for t in self.tasks if t.status == "wait"), None)
+                if t is None:
+                    break
+                self._RunTask(t)
+        finally:
+            self.running = False
+            self.proc = None
+            self.AddLog("info", "── Queue finished ──")
+
+
+    #-----------------------------------------------------------------------------------------------------------------
+    def _RunTask( self, t ):
+        out = self.OutPath(t)
+        part = out + ".part"
+        t.outfile, t.done_bytes, t.done_files = out, 0, 0
+        t.status, t.started, t.ended, t.rc = "run", time.time(), None, None
+        
+        try:
+            if not os.path.isdir(os.path.dirname(out)):
+                os.mkdir(os.path.dirname(out))      # only create the last level, never whole paths
+                self.AddLog("info", f"Directory created: {Short(os.path.dirname(out))}")
+        except OSError as e:
+            self.AddLog("err", f"Target directory: {e} – queue stopped")
+            t.status, t.ended = "err", time.time()
+            self.stop_req = True
+            return
+            
+        cmd = self.TarCmd(t, part)
+        
+        self.AddLog("cmd", "$ " + " ".join(shlex.quote(c) for c in cmd))
+        
+        parents = {}
+        for s in t.sources:
+            s = s.rstrip("/") or "/"
+            parents[os.path.basename(s) or "."] = os.path.dirname(s) or "/"
+            
+        try:
+            self.proc = p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                             start_new_session=True)
+        except OSError as e:
+            self.AddLog("err", str(e))
+            t.status, t.ended = "err", time.time()
+            return
+
+
+        def RdOut():
+            for raw in p.stdout:
+                line = raw.decode(errors="replace").rstrip("\n")
+                t.done_files += 1
+                first = line.split("/", 1)[0]
+                par = parents.get(first)
+                if par:
+                    try:
+                        st = os.lstat(os.path.join(par, line))
+                        if stat.S_ISREG(st.st_mode):
+                            t.done_bytes += st.st_size
+                    except OSError:
+                        pass
+                self.AddLog("file", line)
+
+
+        def RdErr():
+            for raw in p.stderr:
+                self.AddLog("err", raw.decode(errors="replace").rstrip("\n"))
+
+
+        # _RunTask
+        th = [threading.Thread(target=RdOut, daemon=True), threading.Thread(target=RdErr, daemon=True)]
+        
+        for x in th:
+            x.start()
+        rc = p.wait()
+        
+        for x in th:
+            x.join()
+        t.rc, t.ended = rc, time.time()
+        
+        if self.stop_req:
+            t.status = "abort"
+            self.AddLog("err", f"Aborted – partial archive kept as {Short(part)}")
+        elif rc in (0, 1):
+            try:
+                os.replace(part, out)
+            except OSError as e:
+                self.AddLog("err", f"Rename: {e}")
+                t.status = "err"
+                return
+            t.status = "ok" if rc == 0 else "warn"
+            sz = os.path.getsize(out)
+            self.AddLog("ok" if rc == 0 else "err",
+                        f"{'Done' if rc == 0 else 'Done with warnings (rc=1)'}: {Short(out)}  "
+                        f"{Human(sz)} in {HMS(t.ended - t.started)}")
+        else:
+            t.status = "err"
+            self.AddLog("err", f"tar ERROR rc={rc} – partial archive: {Short(part)}")
+
+
+
+    #-----------------------------------------------------------------------------------------------------------------
+    def Abort(self):
+        if not self.running:
+            self.Say("Nothing is running.")
+            return
+
+
+        def Do():
+            self.stop_req = True
+            p = self.proc
+            if p and p.poll() is None:
+                try:
+                    os.killpg(p.pid, signal.SIGTERM)
+                except OSError:
+                    pass
+                    
+        self.confirm = ("Abort the running task and stop the queue? (y/n)", Do)
+
+
+    #-----------------------------------------------------------------------------------------------------------------
+    def Put( self, y, x, s, attr = 0, w = None ):
+        H, W = self.scr.getmaxyx()
+        if y < 0 or y >= H or x >= W:
+            return
+        w = min(w if w is not None else W - x, W - x)
+        if w <= 0:
+            return
+            
+        try:
+            self.scr.addnstr(y, x, s, w, attr)
+        except curses.error:
+            pass
+
+
+    #-----------------------------------------------------------------------------------------------------------------
+    def Box(self, y, x, h, w, title, focus):
+        a = curses.color_pair(4) | curses.A_BOLD if focus else curses.color_pair(0)
+        try:
+            self.scr.attron(a)
+            self.scr.hline(y, x + 1, curses.ACS_HLINE, w - 2)
+            self.scr.hline(y + h - 1, x + 1, curses.ACS_HLINE, w - 2)
+            self.scr.vline(y + 1, x, curses.ACS_VLINE, h - 2)
+            self.scr.vline(y + 1, x + w - 1, curses.ACS_VLINE, h - 2)
+            
+            for yy, xx, ch in ((y, x, curses.ACS_ULCORNER), (y, x + w - 1, curses.ACS_URCORNER),
+                               (y + h - 1, x, curses.ACS_LLCORNER)):
+                self.scr.addch(yy, xx, ch)
+            try:
+                self.scr.addch(y + h - 1, x + w - 1, curses.ACS_LRCORNER)
+            except curses.error:
+                pass
+                
+            self.scr.attroff(a)
+            
+        except curses.error:
+            pass
+            
+        if title:
+            self.Put(y, x + 2, f" {title} "[: w - 4], a)
+
+
+    #-----------------------------------------------------------------------------------------------------------------
+    def Draw(self):
+        s = self.scr
+        s.erase()
+        self.cursor_at = None
+        H, W = s.getmaxyx()
+        
+        if H < 15 or W < 60:
+            self.Put(0, 0, "Terminal too small (min. 60x15)")
+            s.refresh()
+            return
+            
+        top_h = max(10, int((H - 2) * 0.58))
+        log_h = H - 2 - top_h
+        lw = W // 2
+        rw = W - lw
+        
+        self.Put(0, 0, " asbak – tar -I pigz ".ljust(W), curses.color_pair(5) | curses.A_BOLD)
+        self.DrawLeft ( 1,         0,  top_h, lw )
+        self.DrawRight( 1,         lw, top_h, rw )
+        self.DrawLog  ( 1 + top_h, 0,  log_h, W  )
+        
+        if self.picker:
+            self.DrawPicker(H, W)
+        self.DrawFooter(H - 1, W)
+        
+        try:
+            if self.cursor_at:
+                curses.curs_set(1)
+                s.move(*self.cursor_at)
+            else:
+                curses.curs_set(0)
+        except curses.error:
+            pass
+            
+        s.refresh()
+
+    #-----------------------------------------------------------------------------------------------------------------
+    def DrawLeft(self, y, x, h, w):
+        self.Box(y, x, h, w, Short(self.cwd), self.focus == "L")
+        rows = h - 2
+        
+        if self.lcur < self.ltop:
+            self.ltop = self.lcur
+            
+        if self.lcur >= self.ltop + rows:
+            self.ltop = self.lcur - rows + 1
+            
+        for i in range(rows):
+            idx = self.ltop + i
+            if idx >= len(self.entries):
+                break
+            name, isdir, islink = self.entries[idx]
+            full = os.path.join(self.cwd, name)
+            marked = full in self.marks
+            label = ("*" if marked else " ") + Clean(name) + ("/" if isdir and name != ".." else "") \
+                + ("@" if islink else "")
+            sz = "" if name == ".." else MB(self.sizes.get(full))
+            lw = w - 2 - 11
+            
+            if len(label) > lw:
+                label = label[: lw - 1] + "…"
+                
+            label = label.ljust(lw) + sz.rjust(10) + " "
+            attr = curses.color_pair(2) | curses.A_BOLD if isdir else 0
+            
+            if marked:
+                attr = curses.color_pair(3) | curses.A_BOLD
+                
+            if idx == self.lcur:
+                attr |= curses.A_REVERSE if self.focus == "L" else curses.A_UNDERLINE
+                
+            self.Put(y + 1 + i, x + 1, label.ljust(w - 2), attr, w - 2)
+            
+        self.Put(y, x + w - 6, " MB ", curses.color_pair(4) | curses.A_BOLD if self.focus == "L" else 0)
+        
+        if self.marks:
+            ms = [self.sizes.get(m) for m in self.marks]
+            msz = MB(sum(ms)) if None not in ms else "…"
+            self.Put(y + h - 1, x + 2, f" {len(self.marks)} marked: {msz} MB ", curses.color_pair(3) | curses.A_BOLD)
+            
+        tot = f" Σ {MB(self.DirTotal())} MB "
+        self.Put(y + h - 1, x + w - 1 - len(tot), tot)
+
+
+    #-----------------------------------------------------------------------------------------------------------------
+    def DrawRight(self, y, x, h, w):
+        foc = self.focus == "R"
+        self.Box(y, x, h, w, f"Tasks ({len(self.tasks)})", foc)
+        
+        iw     = w - 2
+        free   = self.FreeSpace()
+        tstate = self.TargetState()
+        tnote  = {"ok": "", "new": " (new)", "missing": " MISSING!"}[tstate]
+        fields = [
+            ("Target: ", Short(self.TargetDir()),
+             tnote + (f" free {Human(free)}" if free is not None and tstate != "missing" else "")),
+            ("Prefix: ", self.cfg["prefix"], f"  → {self.cfg['prefix']}<name>{self.cfg['ext']}"),
+        ]
+        
+        for i, (lab, val, extra) in enumerate(fields):
+            yy = y + 1 + i
+            
+            if self.edit and self.edit["kind"] == ("target", "prefix")[i]:
+                self.DrawEdit(yy, x + 1, iw, lab)
+                continue
+            attr = curses.A_REVERSE if foc and self.rcur == i else 0
+            
+            if i == 0 and tstate == "missing":
+                attr |= curses.color_pair(1) | curses.A_BOLD
+            room = iw - len(extra) - len(lab)
+            
+            if len(val) > room:
+                val = "…" + val[-(room - 1):]
+                
+            line = (lab + val).ljust(iw - len(extra)) + extra
+            self.Put(yy, x + 1, line, attr, iw)
+            
+        try:
+            self.scr.hline(y + 3, x + 1, curses.ACS_HLINE, iw)
+        except curses.error:
+            pass
+            
+        run = next((t for t in self.tasks if t.status == "run"), None)
+        prog_h = 3 if run else 0
+        rows = h - 2 - 3 - prog_h
+        tcur = self.rcur - 2
+        
+        if tcur >= 0:
+            if tcur < self.rtop:
+                self.rtop = tcur
+            if tcur >= self.rtop + rows:
+                self.rtop = tcur - rows + 1
+                
+        if not self.tasks:
+            self.Put(y + 4, x + 2, "Mark on the left (Space), then 'a' / 'A'.", curses.A_DIM, iw - 1)
+            
+        for i in range(rows):
+            idx = self.rtop + i
+            if idx >= len(self.tasks):
+                break
+            t = self.tasks[idx]
+            yy = y + 4 + i
+            col = {"wait": 0, "run": 3, "ok": 6, "warn": 3, "err": 1, "abort": 1}[t.status]
+            head = f"{idx + 1:>2} {SYM[t.status]} "
+            
+            if self.edit and self.edit["kind"] == "name" and self.edit["task"] is t:
+                self.Put(yy, x + 1, head, curses.color_pair(col))
+                self.DrawEdit(yy, x + 1 + len(head), iw - len(head), self.cfg["prefix"], suffix=self.cfg["ext"])
+                continue
+            fname = self.cfg["prefix"] + t.name + self.cfg["ext"]
+            src = Short(t.sources[0]) + (f" +{len(t.sources) - 1}" if len(t.sources) > 1 else "")
+            size = Human(t.total_bytes)
+            
+            if t.status in ("ok", "warn") and t.outfile and os.path.exists(t.outfile):
+                size = f"{Human(t.total_bytes)}→{Human(os.path.getsize(t.outfile))}"
+                
+            if t.status == "wait" and os.path.exists(self.OutPath(t)):
+                fname += " (exists!)"
+                
+            right = f" {size}"
+            mid = f"{fname}  ← {src}"
+            avail = iw - len(head) - len(right)
+            line = head + mid[:avail].ljust(avail) + right
+            attr = curses.color_pair(col) | (curses.A_BOLD if t.status == "run" else 0)
+            if foc and self.rcur == idx + 2:
+                attr |= curses.A_REVERSE
+            self.Put(yy, x + 1, line, attr, iw)
+            
+        if run:
+            self.DrawProgress(run, y + h - 1 - prog_h, x + 1, iw)
+
+    #-----------------------------------------------------------------------------------------------------------------
+    def DrawProgress(self, t, y, x, w):
+        try:
+            self.scr.hline(y, x, curses.ACS_HLINE, w)
+        except curses.error:
+            pass
+            
+        el = time.time() - t.started
+        frac = None
+        
+        if t.total_bytes:
+            frac = min(1.0, t.done_bytes / t.total_bytes)
+        elif t.total_files:
+            frac = min(1.0, t.done_files / t.total_files)
+            
+        part = (t.outfile or "") + ".part"
+        
+        try:
+            osz = os.path.getsize(part)
+        except OSError:
+            osz = 0
+            
+        rate = t.done_bytes / el if el > 0 else 0
+        eta = ""
+        
+        if frac and t.total_bytes and rate > 0:
+            eta = f"  ETA {HMS((t.total_bytes - t.done_bytes) / rate)}"
+            
+        n_all = len(self.tasks)
+        idx = self.tasks.index(t) + 1
+        pct = f"{frac * 100:5.1f}%" if frac is not None else "  ?  %"
+        barw = max(5, w - len(pct) - 12)
+        fill = int(barw * (frac or 0))
+        
+        self.Put(y + 1, x, f"[{idx}/{n_all}] ", curses.A_BOLD)
+        self.Put(y + 1, x + 8, "█" * fill + "░" * (barw - fill), curses.color_pair(6))
+        self.Put(y + 1, x + 9 + barw, pct, curses.A_BOLD)
+        tf = f"/{t.total_files}" if t.total_files else ""
+        self.Put(y + 2, x, f"{Human(t.done_bytes)}/{Human(t.total_bytes)}  {t.done_files}{tf} files  "
+                           f"→ {Human(osz)}  {Human(rate)}/s  {HMS(el)}{eta}", 0, w)
+
+
+    #-----------------------------------------------------------------------------------------------------------------
+    def DrawEdit(self, y, x, w, label, suffix=""):
+        e = self.edit
+        self.Put(y, x, label, curses.A_BOLD)
+        
+        fx = x + len(label)
+        fw = w - len(label) - len(suffix) - 1
+        
+        start = max(0, e["pos"] - fw + 1)
+        
+        vis = e["buf"][start:start + fw]
+        
+        self.Put(y, fx, vis.ljust(fw), curses.color_pair(5), fw)
+        self.Put(y, fx + fw, suffix, curses.A_DIM)
+        
+        cx = fx + e["pos"] - start
+        ch = e["buf"][e["pos"]] if e["pos"] < len(e["buf"]) else " "
+        
+        self.Put(y, cx, ch, curses.color_pair(7) | curses.A_BOLD | curses.A_REVERSE, 1)
+        self.cursor_at = (y, cx)
+
+
+    #-----------------------------------------------------------------------------------------------------------------
+    def OpenPicker(self):
+        self.picker = {"cwd": "/", "cur": 0, "top": 0, "ents": []}
+        self.PickerRead()
+
+
+    #-----------------------------------------------------------------------------------------------------------------
+    def PickerRead(self, select=None):
+        pk = self.picker
+        ents = []
+        
+        try:
+            for e in os.scandir(pk["cwd"]):
+                if not self.show_hidden and e.name.startswith("."):
+                    continue
+                try:
+                    if e.is_dir():             
+                        ents.append((e.name, e.is_symlink()))
+                except OSError:
+                    pass
+        except OSError as ex:
+            self.Say(f"Error: {ex.strerror}")
+            
+        ents.sort(key=lambda x: x[0].lower().lstrip("."))
+        head = [("<<", False)] + ([("..", False)] if pk["cwd"] != "/" else [])
+        pk["ents"] = head + ents
+        pk["cur"] = pk["top"] = 0
+        if select:
+            for i, (n, _) in enumerate(pk["ents"]):
+                if n == select:
+                    pk["cur"] = i
+
+
+    #-----------------------------------------------------------------------------------------------------------------
+    def PickerResult(self, base):
+        return os.path.join(base, SUBDIR) if self.cfg["date_subdir"] else base
+
+
+    #-----------------------------------------------------------------------------------------------------------------
+    def PickerChoose(self, base):
+        self.SetTarget(self.PickerResult(base))
+        self.picker = None
+        self.Say(f"Target: {Short(self.TargetDir())} (saved)")
+
+
+    #-----------------------------------------------------------------------------------------------------------------
+    def PickerUp(self):
+        pk = self.picker
+        if pk["cwd"] != "/":
+            old = os.path.basename(pk["cwd"])
+            pk["cwd"] = os.path.dirname(pk["cwd"])
+            self.PickerRead(select=old)
+
+
+    #-----------------------------------------------------------------------------------------------------------------
+    def DrawPicker(self, H, W):
+        pk = self.picker
+        w = min(W - 8, 90)
+        h = H - 6
+        y0, x0 = 3, (W - w) // 2
+        for i in range(h):
+            self.Put(y0 + i, x0, " " * w)
+        self.Box(y0, x0, h, w, "Select target directory", True)
+        iw = w - 2
+        self.Put(y0 + 1, x0 + 1, (" " + pk["cwd"])[-iw:], curses.A_BOLD, iw)
+        
+        try:
+            self.scr.hline(y0 + 2, x0 + 1, curses.ACS_HLINE, iw)
+            self.scr.hline(y0 + h - 4, x0 + 1, curses.ACS_HLINE, iw)
+        except curses.error:
+            pass
+            
+        rows = h - 7
+        
+        if pk["cur"] < pk["top"]:
+            pk["top"] = pk["cur"]
+            
+        if pk["cur"] >= pk["top"] + rows:
+            pk["top"] = pk["cur"] - rows + 1
+            
+        for i in range(rows):
+            idx = pk["top"] + i
+            if idx >= len(pk["ents"]):
+                break
+            n, link = pk["ents"][idx]
+            if n == "<<":
+                label, attr = " ✔ use this directory", curses.color_pair(6) | curses.A_BOLD
+            elif n == "..":
+                label, attr = " ..", curses.color_pair(2) | curses.A_BOLD
+            else:
+                label = " " + Clean(n) + "/" + ("@" if link else "")
+                attr = curses.color_pair(2) | curses.A_BOLD
+            if idx == pk["cur"]:
+                attr |= curses.A_REVERSE
+            self.Put(y0 + 3 + i, x0 + 1, label.ljust(iw), attr, iw)
+            
+        chk = "x" if self.cfg["date_subdir"] else " "
+        self.Put(y0 + h - 3, x0 + 2, f"[{chk}] Append date directory BAK_YYYY_MM_DD   (d)", 0, iw - 2)
+        
+        n, _ = pk["ents"][pk["cur"]]
+        base = pk["cwd"] if n in ("<<", "..") else os.path.join(pk["cwd"], n)
+        res  = datetime.datetime.now().strftime(self.PickerResult(base))
+        lab  = " → "
+        room = iw - len(lab) - 1
+        
+        if len(res) > room:
+            res = "…" + res[-(room - 1):]
+            
+        self.Put(y0 + h - 2, x0 + 1, lab + res, curses.color_pair(3) | curses.A_BOLD, iw)
+
+
+    #-----------------------------------------------------------------------------------------------------------------
+    def KeyPicker(self, k):
+        pk = self.picker
+        n = len(pk["ents"])
+        rows = max(1, self.scr.getmaxyx()[0] - 13)
+        name = pk["ents"][pk["cur"]][0]
+        sel = os.path.join(pk["cwd"], name)
+        #-----
+        if k in ("\x1b", "q"):
+            self.picker = None
+        #-----
+        elif k == curses.KEY_UP:
+            pk["cur"] = max(0, pk["cur"] - 1)
+        #-----
+        elif k == curses.KEY_DOWN:
+            pk["cur"] = min(n - 1, pk["cur"] + 1)
+        #-----
+        elif k == curses.KEY_PPAGE:
+            pk["cur"] = max(0, pk["cur"] - rows)
+        #-----
+        elif k == curses.KEY_NPAGE:
+            pk["cur"] = min(n - 1, pk["cur"] + rows)
+        #-----
+        elif k == curses.KEY_HOME:
+            pk["cur"] = 0
+        #-----
+        elif k == curses.KEY_END:
+            pk["cur"] = n - 1
+        #-----
+        elif k in ("\n", curses.KEY_ENTER, curses.KEY_RIGHT):
+            if name == "<<":
+                if k != curses.KEY_RIGHT:
+                    self.PickerChoose(pk["cwd"])
+            elif name == "..":
+                self.PickerUp()
+            else:
+                pk["cwd"] = os.path.realpath(sel)
+                self.PickerRead()
+        #-----
+        elif k in (curses.KEY_LEFT, curses.KEY_BACKSPACE, "\x7f", "\b"):
+            self.PickerUp()
+        #-----
+        elif k == " ":
+            self.PickerChoose(pk["cwd"] if name in ("<<", "..") else os.path.realpath(sel))
+        #-----
+        elif k == "d":
+            self.cfg["date_subdir"] = not self.cfg["date_subdir"]
+            self.SaveCfg()
+        #-----
+        elif k == ".":
+            self.show_hidden = not self.show_hidden
+            self.cfg["show_hidden"] = self.show_hidden
+            self.SaveCfg()
+            self.PickerRead(select=name)
+        #-----
+        elif k == "~":
+            pk["cwd"] = HOME
+            self.PickerRead()
+        #-----
+        elif k == "/":
+            pk["cwd"] = "/"
+            self.PickerRead()
+
+
+    #-----------------------------------------------------------------------------------------------------------------
+    def DrawLog(self, y, x, h, w):
+        self.Box(y, x, h, w, "Live", False)
+        rows = h - 2
+        with self.lock:
+            lines = list(self.log)[-rows:] if rows > 0 else []
+        cmap = {"file": 0, "err": curses.color_pair(1), "cmd": curses.color_pair(4) | curses.A_BOLD,
+                "ok": curses.color_pair(6) | curses.A_BOLD, "info": curses.A_DIM}
+        for i, (k, txt) in enumerate(lines):
+            if len(txt) > w - 2:
+                txt = "…" + txt[-(w - 3):] if k == "file" else txt[: w - 2]
+            self.Put(y + 1 + i, x + 1, txt, cmap.get(k, 0), w - 2)
+
+
+    #-----------------------------------------------------------------------------------------------------------------
+    def DrawFooter(self, y, W):
+        if self.confirm:
+            self.Put(y, 0, (" " + self.confirm[0]).ljust(W), curses.color_pair(7) | curses.A_BOLD)
+            return
+            
+        #-----
+        if self.picker:
+            txt = " ↑↓ move │ Enter/→ open │ ←/Bksp up │ Space use selected │ d date dir │ . hidden │ ~ / │ Esc"
+        #-----
+        elif self.edit:
+            txt = " Enter=accept  Esc=cancel  ←→ Home End Del ^U=clear"
+        #-----
+        elif self.msg and time.time() - self.msg_t < 4:
+            self.Put(y, 0, (" " + self.msg).ljust(W), curses.color_pair(5) | curses.A_BOLD)
+            return
+        #-----
+        elif self.focus == "L":
+            txt = " Tab panel │ Space mark │ a task/entry │ A all→1 archive │ . hidden │ R sizes │ z target here │ F5 start │ x abort │ q quit"
+        #-----
+        else:
+            txt = " Tab panel │ Enter pick/edit │ e text │ d delete │ K/J up/down │ r redo │ C clean up │ F5 start │ x abort │ q quit"
+
+        st = "  ● RUNNING " if self.running else ""
+        self.Put(y, 0, txt.ljust(W - len(st))[: W - len(st)], curses.color_pair(5))
+        if st:
+            self.Put(y, W - len(st), st, curses.color_pair(7) | curses.A_BOLD)
+
+
+    #-----------------------------------------------------------------------------------------------------------------
+    def Key(self, k):
+        if self.confirm:
+            if k in ("j", "J", "y", "Y"):
+                cb = self.confirm[1]
+                self.confirm = None
+                cb()
+            elif k in ("n", "N", "\x1b", "q"):
+                self.confirm = None
+            return True
+            
+        if self.picker:
+            self.KeyPicker(k)
+            return True
+            
+        if self.edit:
+            self.KeyEdit(k)
+            return True
+            
+        if k in ("q", curses.KEY_F10):
+            if self.running:
+                def Bye():
+                    self.stop_req = True
+                    if self.proc and self.proc.poll() is None:
+                        try:
+                            os.killpg(self.proc.pid, signal.SIGTERM)
+                        except OSError:
+                            pass
+                    self.quit = True
+                self.confirm = ("Backup is running! Abort and quit? (y/n)", Bye)
+                return True
+            return False
+
+        #-----
+        if k == "\t":
+            self.focus = "R" if self.focus == "L" else "L"
+        #-----
+        elif k in (curses.KEY_F5, "s"):
+            self.StartQueue()
+        #-----
+        elif k == "x":
+            self.Abort()
+        #-----
+        elif self.focus == "L":
+            self.KeyLeft(k)
+        #-----
+        else:
+            self.KeyRight(k)
+
+        return True
+
+
+    #-----------------------------------------------------------------------------------------------------------------
+    def KeyLeft(self, k):
+        n = len(self.entries)
+        rows = max(1, int((self.scr.getmaxyx()[0] - 2) * 0.58) - 2)
+
+        #-----
+        if k == curses.KEY_UP:
+            self.lcur = max(0, self.lcur - 1)
+        #-----
+        elif k == curses.KEY_DOWN:
+            self.lcur = min(n - 1, self.lcur + 1)
+        #-----
+        elif k == curses.KEY_PPAGE:
+            self.lcur = max(0, self.lcur - rows)
+        #-----
+        elif k == curses.KEY_NPAGE:
+            self.lcur = min(n - 1, self.lcur + rows)
+        #-----
+        elif k == curses.KEY_HOME:
+            self.lcur = 0
+        #-----
+        elif k == curses.KEY_END:
+            self.lcur = n - 1
+        #-----
+        elif k in ("\n", curses.KEY_ENTER, curses.KEY_RIGHT):
+            if not n:
+                return
+            name, isdir, _ = self.entries[self.lcur]
+            if name == "..":
+                self.GoUp()
+            elif isdir:
+                self.cwd = os.path.join(self.cwd, name)
+                self.ReadDir()
+        #-----
+        elif k in (curses.KEY_LEFT, curses.KEY_BACKSPACE, "\x7f", "\b"):
+            self.GoUp()
+        #-----
+        elif k in (" ", curses.KEY_IC):
+            if n and self.entries[self.lcur][0] != "..":
+                full = os.path.join(self.cwd, self.entries[self.lcur][0])
+                if full in self.marks:
+                    self.marks.remove(full)
+                else:
+                    self.marks.append(full)
+            self.lcur = min(n - 1, self.lcur + 1)
+        #-----
+        elif k == ".":
+            self.show_hidden = not self.show_hidden
+            self.cfg["show_hidden"] = self.show_hidden
+            self.SaveCfg()
+            cur = self.entries[self.lcur][0] if n else None
+            self.ReadDir(select=cur)
+        #-----
+        elif k == "~":
+            self.cwd = HOME
+            self.ReadDir()
+        #-----
+        elif k == "z":
+            self.SetTarget(self.PickerResult(self.cwd))
+            self.Say(f"Target: {Short(self.TargetDir())} (saved)")
+        #-----
+        elif k == "R":
+            self.QueueSizes(force=True)
+            self.Say("Recalculating sizes …")
+        #-----
+        elif k == "a":
+            self.AddTasks(False)
+        #-----
+        elif k == "A":
+            self.AddTasks(True)
+
+
+    #-----------------------------------------------------------------------------------------------------------------
+    def GoUp(self):
+        if self.cwd == "/":
+            return
+        old = os.path.basename(self.cwd)
+        self.cwd = os.path.dirname(self.cwd)
+        self.ReadDir(select=old)
+
+
+    #-----------------------------------------------------------------------------------------------------------------
+    def KeyRight(self, k):
+        n = len(self.tasks) + 2
+        idx = self.rcur - 2
+        t = self.tasks[idx] if 0 <= idx < len(self.tasks) else None
+
+        #-----
+        if k == curses.KEY_UP:
+            self.rcur = max(0, self.rcur - 1)
+        #-----
+        elif k == curses.KEY_DOWN:
+            self.rcur = min(n - 1, self.rcur + 1)
+        #-----
+        elif k == curses.KEY_HOME:
+            self.rcur = 0
+        #-----
+        elif k == curses.KEY_END:
+            self.rcur = n - 1
+        #-----
+        elif k in ("\n", curses.KEY_ENTER) and self.rcur == 0:
+            self.OpenPicker()
+        #-----
+        elif k in ("\n", curses.KEY_ENTER, "e"):
+            if self.rcur == 0:
+                self.edit = {"kind": "target", "buf": self.target}
+            elif self.rcur == 1:
+                self.edit = {"kind": "prefix", "buf": self.cfg["prefix"]}
+            elif t and t.status != "run":
+                self.edit = {"kind": "name", "buf": t.name, "task": t}
+            if self.edit:
+                self.edit["pos"] = len(self.edit["buf"])
+        #-----
+        elif k in ("d", curses.KEY_DC) and t:
+            if t.status == "run":
+                self.Say("Currently running – abort with x first.")
+            else:
+                t.cancel_scan = True
+                self.tasks.remove(t)
+                self.rcur = min(self.rcur, len(self.tasks) + 1)
+        #-----
+        elif k in ("K", "J") and t:
+            j = idx + (-1 if k == "K" else 1)
+            if 0 <= j < len(self.tasks):
+                self.tasks[idx], self.tasks[j] = self.tasks[j], self.tasks[idx]
+                self.rcur = j + 2
+        #-----
+        elif k == "r" and t and t.status not in ("run", "wait"):
+            t.status = "wait"
+        #-----
+        elif k == "C":
+            self.tasks = [x for x in self.tasks if x.status in ("wait", "run")]
+            self.rcur = min(self.rcur, len(self.tasks) + 1)
+
+
+    #-----------------------------------------------------------------------------------------------------------------
+    def KeyEdit(self, k):
+        e = self.edit
+        b, p = e["buf"], e["pos"]
+
+        #-----
+        if k in ("\n", curses.KEY_ENTER):
+            val = b.strip()
+            if e["kind"] == "name":
+                val = "".join(c if (c.isalnum() or c in "+-_.") else "_" for c in val)
+                if val:
+                    e["task"].name = self.Unique(val, skip=e["task"])
+            elif e["kind"] == "target" and val:
+                self.SetTarget(val)
+            elif e["kind"] == "prefix":
+                self.cfg["prefix"] = val
+                self.SaveCfg()
+            self.edit = None
+        #-----
+        elif k == "\x1b":
+            self.edit = None
+        #-----
+        elif k == curses.KEY_LEFT:
+            e["pos"] = max(0, p - 1)
+        #-----
+        elif k == curses.KEY_RIGHT:
+            e["pos"] = min(len(b), p + 1)
+        #-----
+        elif k in (curses.KEY_HOME, "\x01"):
+            e["pos"] = 0
+        #-----
+        elif k in (curses.KEY_END, "\x05"):
+            e["pos"] = len(b)
+        #-----
+        elif k in (curses.KEY_BACKSPACE, "\x7f", "\b"):
+            if p:
+                e["buf"], e["pos"] = b[: p - 1] + b[p:], p - 1
+        #-----
+        elif k == curses.KEY_DC:
+            e["buf"] = b[:p] + b[p + 1:]
+        #-----
+        elif k == "\x15":
+            e["buf"], e["pos"] = "", 0
+        #-----
+        elif isinstance(k, str) and k.isprintable():
+            e["buf"], e["pos"] = b[:p] + k + b[p:], p + 1
+
+
+    #-----------------------------------------------------------------------------------------------------------------
+    def Loop(self):
+        self.quit = False
+        self.scr.timeout(150)
+        while not self.quit:
+            self.Draw()
+
+            try:
+                k = self.scr.get_wch()
+            except curses.error:
+                continue
+                
+            except KeyboardInterrupt:
+                k = "q"
+                
+            if k == curses.KEY_RESIZE:
+                continue
+                
+            if not self.Key(k):
+                break
+
+        # TODO: needs more testing            
+        if self.running:  # on quit, wait for tar (killpg was already sent)   
+            p = self.proc
+            if p:
+                try:
+                    p.wait( timeout = 5 )
+                except subprocess.TimeoutExpired:
+                    os.killpg( p.pid, signal.SIGKILL )
+
+
+
+######################################################################################################################
+### Main
+###
+######################################################################################################################
+def Main(scr):
+    curses.curs_set(0)
+    curses.use_default_colors()
+    
+    # works on my system, hehe; need more tests??
+    for i, (fg, bg) in enumerate( [ (curses.COLOR_RED,    -1),
+                                    (curses.COLOR_BLUE,   -1),
+                                    (curses.COLOR_YELLOW, -1),
+                                    (curses.COLOR_CYAN,   -1),
+                                    (curses.COLOR_BLACK, curses.COLOR_CYAN),
+                                    (curses.COLOR_GREEN,  -1),
+                                    (curses.COLOR_BLACK, curses.COLOR_YELLOW)],
+                                    start = 1):
+        curses.init_pair(i, fg, bg)
+
+    curses.set_escdelay(25)
+    App(scr).Loop()
+
+
+
+#---------------------------------------------------------------------------------------------------------------------
+if __name__ == "__main__":
+    locale.setlocale(locale.LC_ALL, "")
+    sys.setrecursionlimit(20000)
+    curses.wrapper(Main)
