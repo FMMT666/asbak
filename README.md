@@ -1,7 +1,7 @@
 asbak
 =====
 
-Mini TAR-PigZ backup program for your home dir, running in the TTY.
+Mini TAR-PigZ backup program for your Linux home dir, running in the TTY.
 
 Two panels, a task queue and a live view of what *tar* is doing.  
 Works via SSH too. *tmux* is your friend.
@@ -40,13 +40,17 @@ over and over again is no fun.
 ---
 ## Requirements
 
-  - Linux (or anything else with GNU tar)
+  - Linux
   - Python 3.9+
   - pigz
 
-No additional Python libraries required.
+No additional Python libraries required.  
 
+> Do _not_ use this on macOS.
 
+  a) We already have TimeMachine.  
+  b) The command used in here, "tar -I pigz ..." will trigger sth completely different!
+  
 ---
 ## Usage
 
@@ -56,14 +60,16 @@ Make it executable, copy it to wherever your PATH points to and start it:
     cp asbak ~/bin
     asbak
 
-Mark some directories with SPACE, press "a" to add them as tasks and "s" to start.  
-The tasks are then processed from top to bottom. New ones can be added at any time.
+Mark some directories with SPACE, press "a" to add them as tasks and "F5" or "s" to start.  
+The tasks are then processed from top to bottom. New ones can be added at any time.  
+In case you get lost, there's now a help window available via "h" or "?".
 
 ### Everywhere
 
     Tab             : switch panel
     s, F5           : start
     x               : abort the running task and stop the queue
+    ?, h            : help
     q, F10          : quit
 
 ### Left Panel, Files
@@ -72,9 +78,9 @@ The tasks are then processed from top to bottom. New ones can be added at any ti
     Left, Backspace : one directory up
     Space, Ins      : mark
     a               : add one task per marked entry
-    A               : add all marked entries as a single task (one archive)
+    A               : add all marked entries as a single task (one archive); shift+a
     z               : use the current directory as target
-    R               : recalculate sizes
+    R               : recalculate sizes; shift+r
     .               : show or hide hidden files
     ~               : go home
 
@@ -83,9 +89,9 @@ The tasks are then processed from top to bottom. New ones can be added at any ti
     Enter           : select target directory; edit prefix or task name
     e               : edit as text; the target may contain %Y, %m, %d, ...
     d, Del          : delete task
-    K, J            : move task up or down
+    J, K            : move task up or down; shift+j/k
     r               : redo task
-    C               : clean up; remove all finished tasks
+    C               : clean up; remove all finished tasks; shift+c
 
 ### Restore
 
@@ -133,6 +139,10 @@ Not built-in, you will need to do this manually:
 
 ---
 ## NEWS
+
+### CHANGES 2026/12/10
+	- added a help window bc who reads docs anyway
+	- minor status line changes
 
 ### CHANGES 2026/12/XX
     - initial version

@@ -35,11 +35,11 @@ import threading
 import time
 
 
-VERSION = 1.0
+VERSION = 1.1
 
 
 HOME = os.path.expanduser("~")
-CONF = os.path.join(HOME, ".config", "asbak.json")
+CONF = os.path.join(  HOME, ".config", "asbak.json" )
 DEFAULTS = {
     "target"     : None,            # None -> start in the current dir
     "prefix"     : os.uname().nodename.split(".")[0] + "_",   # name of the machine
@@ -59,6 +59,39 @@ SYM    = {"wait" : "·",
           "err"  : "✘",
           "abort": "■"
 } # END sym
+
+
+HELP_TEXT = [
+    "EVERYWHERE",
+    "  Tab              : switch panel",
+    "  s, F5            : start the queue (top to bottom)",
+    "  x                : abort the running task and stop the queue",
+    "  ?, h             : this help",
+    "  q, F10           : quit",
+    "",
+    "LEFT PANEL, FILES",
+    "  Enter, Right     : enter directroy",
+    "  Left, Backspace  : one directory up",
+    "  Space, Ins       : mark",
+    "  a                : add one task per marked entry",
+    "  A                : add all marked entries as one archive",
+    "  z                : use the current directory as target",
+    "  R                : recalculate sizes",
+    "  .                : show or hide hiden files",
+    "  ~                : go home",
+    "",
+    "RIGHT PANEL, TASKS",
+    "  Enter            : select target; edit prefix or task name",
+    "  e                : edit as text; targret may use %Y %m %d ...",
+    "  d, Del           : delete task",
+    "  K, J             : move task up or down",
+    "  r                : redo a finished, failed or aborted task",
+    "  C                : clean up; remove all finished tasks",
+    "",
+    "SYMBOLS",
+    "  ·  waiting    ▶  running    ✔  done    !  done with warnings",
+    "  ✘  error      ■  aborted    @  symlink    *  marked",
+] # END HELP_TEXT
 
 
 
@@ -236,6 +269,7 @@ class App:
         self.edit        = None          # dict(kind, buf, pos, task)
         self.confirm     = None          # (question, callback)
         self.picker      = None          # directory picker overlay
+        self.help        = None          # help overlay; dict(top)
         self.cursor_at   = None          # (y, x) of the visible input cursor
         self.proc        = None
         self.running     = False
@@ -634,10 +668,10 @@ class App:
         a = curses.color_pair(4) | curses.A_BOLD if focus else curses.color_pair(0)
         try:
             self.scr.attron(a)
-            self.scr.hline(y, x + 1, curses.ACS_HLINE, w - 2)
-            self.scr.hline(y + h - 1, x + 1, curses.ACS_HLINE, w - 2)
-            self.scr.vline(y + 1, x, curses.ACS_VLINE, h - 2)
-            self.scr.vline(y + 1, x + w - 1, curses.ACS_VLINE, h - 2)
+            self.scr.hline( y,         x + 1,     curses.ACS_HLINE, w - 2)
+            self.scr.hline( y + h - 1, x + 1,     curses.ACS_HLINE, w - 2)
+            self.scr.vline( y + 1,     x,         curses.ACS_VLINE, h - 2)
+            self.scr.vline( y + 1,     x + w - 1, curses.ACS_VLINE, h - 2)
             
             for yy, xx, ch in ((y, x, curses.ACS_ULCORNER), (y, x + w - 1, curses.ACS_URCORNER),
                                (y + h - 1, x, curses.ACS_LLCORNER)):
@@ -680,6 +714,8 @@ class App:
         
         if self.picker:
             self.DrawPicker(H, W)
+        elif self.help:
+            self.DrawHelp(H, W)
         self.DrawFooter(H - 1, W)
         
         try:
@@ -893,6 +929,71 @@ class App:
 
 
     #-----------------------------------------------------------------------------------------------------------------
+    # common frame for all overlays; returns the inner area
+    def DrawOverlay(self, H, W, title):
+        w  = min(W - 8, 90)
+        h  = H - 6
+        y0 = 3
+        x0 = (W - w) // 2
+        
+        for i in range(h):
+            self.Put(y0 + i, x0, " " * w)
+            
+        self.Box(y0, x0, h, w, title, True)
+        return y0, x0, h, w
+
+
+    #-----------------------------------------------------------------------------------------------------------------
+    def DrawHelp(self, H, W):
+        hp = self.help
+        y0, x0, h, w = self.DrawOverlay(H, W, f"Help – asbak v{VERSION}")
+        iw   = w - 4
+        rows = h - 2
+        
+        hp["top"] = max(0, min(hp["top"], len(HELP_TEXT) - rows))
+        
+        for i in range(rows):
+            idx = hp["top"] + i
+            if idx >= len(HELP_TEXT):
+                break
+            line = HELP_TEXT[idx]
+            attr = curses.color_pair(4) | curses.A_BOLD if line and not line.startswith(" ") else 0
+            self.Put(y0 + 1 + i, x0 + 2, line, attr, iw)
+            
+        if hp["top"] > 0:
+            self.Put(y0,         x0 + w - 6, " ↑ ", curses.color_pair(4) | curses.A_BOLD)
+        if hp["top"] + rows < len(HELP_TEXT):
+            self.Put(y0 + h - 1, x0 + w - 6, " ↓ ", curses.color_pair(4) | curses.A_BOLD)
+
+
+    #-----------------------------------------------------------------------------------------------------------------
+    def KeyHelp(self, k):
+        hp   = self.help
+        rows = max(1, self.scr.getmaxyx()[0] - 8)
+        #-----
+        if k in ("\x1b", "q", "?", "h", "\n", curses.KEY_ENTER):
+            self.help = None
+        #-----
+        elif k == curses.KEY_UP:
+            hp["top"] = max(0, hp["top"] - 1)
+        #-----
+        elif k == curses.KEY_DOWN:
+            hp["top"] += 1
+        #-----
+        elif k == curses.KEY_PPAGE:
+            hp["top"] = max(0, hp["top"] - rows)
+        #-----
+        elif k in (curses.KEY_NPAGE, " "):
+            hp["top"] += rows
+        #-----
+        elif k == curses.KEY_HOME:
+            hp["top"] = 0
+        #-----
+        elif k == curses.KEY_END:
+            hp["top"] = len(HELP_TEXT)
+
+
+    #-----------------------------------------------------------------------------------------------------------------
     def OpenPicker(self):
         self.picker = {"cwd": "/", "cur": 0, "top": 0, "ents": []}
         self.PickerRead()
@@ -949,12 +1050,7 @@ class App:
     #-----------------------------------------------------------------------------------------------------------------
     def DrawPicker(self, H, W):
         pk = self.picker
-        w = min(W - 8, 90)
-        h = H - 6
-        y0, x0 = 3, (W - w) // 2
-        for i in range(h):
-            self.Put(y0 + i, x0, " " * w)
-        self.Box(y0, x0, h, w, "Select target directory", True)
+        y0, x0, h, w = self.DrawOverlay(H, W, "Select target directory")
         iw = w - 2
         self.Put(y0 + 1, x0 + 1, (" " + pk["cwd"])[-iw:], curses.A_BOLD, iw)
         
@@ -1088,7 +1184,10 @@ class App:
             return
             
         #-----
-        if self.picker:
+        if self.help:
+            txt = " ↑↓ PgUp PgDn scroll │ Esc/q/? close"
+        #-----
+        elif self.picker:
             txt = " ↑↓ move │ Enter/→ open │ ←/Bksp up │ Space use selected │ d date dir │ . hidden │ ~ / │ Esc"
         #-----
         elif self.edit:
@@ -1099,10 +1198,10 @@ class App:
             return
         #-----
         elif self.focus == "L":
-            txt = " Tab panel │ Space mark │ a task/entry │ A all→1 archive │ . hidden │ R sizes │ z target here │ F5 start │ x abort │ q quit"
+            txt = " ?/h help │ Tab panel │ Space mark │ a task/entry │ A all→1 archive │ . hidden │ R sizes │ z target here │ F5/s start │ x abort │ q quit"
         #-----
         else:
-            txt = " Tab panel │ Enter pick/edit │ e text │ d delete │ K/J up/down │ r redo │ C clean up │ F5 start │ x abort │ q quit"
+            txt = " ?/h help │ Tab panel │ Enter pick/edit │ e text │ d delete │ K/J reorder │ r redo │ C clean disp │ F5/s start │ x abort │ q quit"
 
         st = "  ● RUNNING " if self.running else ""
         self.Put(y, 0, txt.ljust(W - len(st))[: W - len(st)], curses.color_pair(5))
@@ -1123,6 +1222,10 @@ class App:
             
         if self.picker:
             self.KeyPicker(k)
+            return True
+            
+        if self.help:
+            self.KeyHelp(k)
             return True
             
         if self.edit:
@@ -1152,6 +1255,9 @@ class App:
         #-----
         elif k == "x":
             self.Abort()
+        #-----
+        elif k in ("?", "h"):
+            self.help = {"top": 0}
         #-----
         elif self.focus == "L":
             self.KeyLeft(k)
@@ -1293,8 +1399,8 @@ class App:
             t.status = "wait"
         #-----
         elif k == "C":
-            self.tasks = [x for x in self.tasks if x.status in ("wait", "run")]
-            self.rcur = min(self.rcur, len(self.tasks) + 1)
+            self.tasks = [  x for x in self.tasks if x.status in ("wait", "run") ]
+            self.rcur = min( self.rcur, len( self.tasks ) + 1 )
 
 
     #-----------------------------------------------------------------------------------------------------------------
@@ -1303,14 +1409,17 @@ class App:
         b, p = e["buf"], e["pos"]
 
         #-----
-        if k in ("\n", curses.KEY_ENTER):
+        if k in ( "\n", curses.KEY_ENTER ):
             val = b.strip()
+            #-----
             if e["kind"] == "name":
-                val = "".join(c if (c.isalnum() or c in "+-_.") else "_" for c in val)
+                val = "".join( c if ( c.isalnum() or c in "+-_." )   else   "_" for c in val )
                 if val:
-                    e["task"].name = self.Unique(val, skip=e["task"])
+                    e["task"].name = self.Unique( val, skip=e["task"] )
+            #-----
             elif e["kind"] == "target" and val:
                 self.SetTarget(val)
+            #-----
             elif e["kind"] == "prefix":
                 self.cfg["prefix"] = val
                 self.SaveCfg()
