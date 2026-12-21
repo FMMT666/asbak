@@ -22,6 +22,7 @@
 import collections
 import curses
 import datetime
+import errno
 import json
 import locale
 import os
@@ -139,6 +140,26 @@ def MB(n):
 
 
 #---------------------------------------------------------------------------------------------------------------------
+# bytes which are still in the RAM, waiting to be written; system-wide, all disks; None if unknown
+def DirtyBytes():
+    try:
+        with open("/proc/meminfo") as f:
+            return sum(int(l.split()[1]) * 1024 for l in f if l.startswith(("Dirty:", "Writeback:")))
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+#---------------------------------------------------------------------------------------------------------------------
+# blocks until the file (or directory) is really on the disk; raises OSError on write errors
+def SyncPath(path):
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+#---------------------------------------------------------------------------------------------------------------------
 class _Abort(Exception):
     pass
 
@@ -182,6 +203,8 @@ class Task:
         self.outfile     = None
         self.started     = None
         self.ended       = None
+        self.sync_start  = None          # set while the archive is being flushed to the disk
+        self.sync_dirty  = None          # highest amount of unwritten bytes seen while flushing
         self.cancel_scan = False
         threading.Thread(target=self._Scan, daemon=True).start()
 
@@ -546,6 +569,7 @@ class App:
         out = self.OutPath(t)
         part = out + ".part"
         t.outfile, t.done_bytes, t.done_files = out, 0, 0
+        t.sync_start = t.sync_dirty = None
         t.status, t.started, t.ended, t.rc = "run", time.time(), None, None
         
         try:
@@ -612,12 +636,33 @@ class App:
             t.status = "abort"
             self.AddLog("err", f"Aborted – partial archive kept as {Short(part)}")
         elif rc in (0, 1):
+            # tar is done, but many GBs might still be in the RAM only 
+            # wait and sync all of this (can be HUUUGE!)
+            # had seen 25GB+ of cache on Ryzen Max+ 495 with 192GB RAM 
+            self.AddLog("info", "tar finished – writing cached data to disk, do NOT unplug …")
+            t.sync_dirty = DirtyBytes()
+            t.sync_start = time.time()
+            try:
+                SyncPath(part)
+            except OSError as e:
+                t.sync_start, t.ended = None, time.time()
+                self.AddLog("err", f"Write to disk FAILED: {e} – archive is NOT safe: {Short(part)}")
+                t.status = "err"
+                return
             try:
                 os.replace(part, out)
+                try:
+                    SyncPath(os.path.dirname(out))      # the new name must be on the disk, too
+                except OSError as e:
+                    if e.errno not in (errno.EINVAL, errno.ENOTSUP):    # some file systems can't sync dirs
+                        raise
             except OSError as e:
+                t.sync_start, t.ended = None, time.time()
                 self.AddLog("err", f"Rename: {e}")
                 t.status = "err"
                 return
+            self.AddLog("info", f"Data is on the disk, took {HMS(time.time() - t.sync_start)}")
+            t.sync_start, t.ended = None, time.time()
             t.status = "ok" if rc == 0 else "warn"
             sz = os.path.getsize(out)
             self.AddLog("ok" if rc == 0 else "err",
@@ -871,6 +916,10 @@ class App:
         except curses.error:
             pass
             
+        if t.sync_start:
+            self.DrawSync(t, y, x, w)
+            return
+            
         el = time.time() - t.started
         frac = None
         
@@ -904,6 +953,29 @@ class App:
         tf = f"/{t.total_files}" if t.total_files else ""
         self.Put(y + 2, x, f"{Human(t.done_bytes)}/{Human(t.total_bytes)}  {t.done_files}{tf} files  "
                            f"→ {Human(osz)}  {Human(rate)}/s  {HMS(el)}{eta}", 0, w)
+
+
+    #-----------------------------------------------------------------------------------------------------------------
+    # tar is finished, wait for the disk
+    def DrawSync(self, t, y, x, w):
+        since = t.sync_start or time.time()             # the runner thread might reset it at any time
+        left  = DirtyBytes()
+        frac  = None
+        
+        if left is not None:
+            t.sync_dirty = max(t.sync_dirty or 0, left)
+            if t.sync_dirty:
+                frac = 1.0 - left / t.sync_dirty
+                
+        pct  = f"{frac * 100:5.1f}%" if frac is not None else "  ?  %"
+        barw = max(5, w - len(pct) - 12)
+        fill = int(barw * (frac or 0))
+        
+        self.Put(y + 1, x, "[sync] ", curses.color_pair(3) | curses.A_BOLD)
+        self.Put(y + 1, x + 8, "█" * fill + "░" * (barw - fill), curses.color_pair(3))
+        self.Put(y + 1, x + 9 + barw, pct, curses.A_BOLD)
+        self.Put(y + 2, x, f"Writing to disk, do NOT unplug!  {Human(left)} left (all disks)  "
+                           f"{HMS(time.time() - since)}", curses.color_pair(3) | curses.A_BOLD, w)
 
 
     #-----------------------------------------------------------------------------------------------------------------

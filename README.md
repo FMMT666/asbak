@@ -27,6 +27,17 @@ Reviews:
 > The only drawback is that tar is actually still a thing. -- source known
 
 
+Now with sync delay for very large files \o/  
+Timer might be a bit inaccurate though ...
+
+    ┌─────────────────────────────────────────────────────────────────────────────┐
+    │[sync]  ██████████░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░  14.8%   │
+    │Writing to disk, do NOT unplug! 22.8G left (all disks)  5:58                 │
+    └─────────────────────────────────────────────────────────────────────────────┘
+
+
+
+
 ---
 ## Why
 
@@ -139,6 +150,9 @@ Not built-in, you will need to do this manually:
 
 ---
 ## NEWS
+
+### CHANGES 2026/12/21
+	- added a sync delay and warning to not unplug the device written to
 
 ### CHANGES 2026/12/10
 	- added a help window bc who reads docs anyway
