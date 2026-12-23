@@ -61,6 +61,7 @@ No additional Python libraries required.
 
   a) We already have TimeMachine.  
   b) The command used in here, "tar -I pigz ..." will trigger sth completely different!
+
   
 ---
 ## Usage
@@ -98,7 +99,7 @@ In case you get lost, there's now a help window available via "h" or "?".
 ### Right Panel, Tasks
 
     Enter           : select target directory; edit prefix or task name
-    e               : edit as text; the target may contain %Y, %m, %d, ...
+    e               : edit as text; target and prefix may contain %Y, %m, %d, %HOST, ...
     d, Del          : delete task
     J, K            : move task up or down; shift+j/k
     r               : redo task
@@ -121,8 +122,8 @@ Not built-in, you will need to do this manually:
     Example for a disk that was mounted via udisksctl, when you start asbak inside ```/run/media/YourName/BACKUP```:
 
          {
-           "target": "/run/media/YourName/BACKUP/BAK_%Y_%m_%d",
-           "prefix": "YourComputerName_",
+           "target": "/run/media/YourName/BACKUP/BAK_%Y_%m_%d_%HOST",
+           "prefix": "%HOST_",
            "ext": ".tgz",
            "compressor": "pigz",
            "start_dir": "~",
@@ -142,6 +143,14 @@ Not built-in, you will need to do this manually:
   
   - The progress bar advances per file. It's not stuck, your file is just huge. #sorrynotsorry
 
+  - After testing this on my brand new Ryzen Max+ 495 with 192GB RAM, it turned out that Linux
+    was using about 30GB of RAM as a buffer. Ugh. So while asbak already reported the backup
+    as done, the kernel was still flushing the buffer in the background for 10+ minutes. Ugh 2.
+    The pigz'd tar archives were not damaged by tar itself, but they were incomplete
+    if the device was unplugged too early. Good ugh 3. That's why a "sync" delay (hopefully
+    working on all machines) was built in. Do not unplug the backup device until asbak has
+    finished waiting for the buffered data to be written to disk.
+
 
 > Lost SSH connections will stop the queue. Better start it in tmux:
 
@@ -151,15 +160,23 @@ Not built-in, you will need to do this manually:
 ---
 ## NEWS
 
+### CHANGES 2026/12/23
+    - version 1.3
+    - target und prefix now also support a %HOST variable (short hostname, w/o subnets, etc.)
+	- dirs are now BAK_YYYY_MM_DD_%HOST by default (fully editable)
+	- prefix supports the same variables as the target; default is now %HOST_ (fully editable too)
+
 ### CHANGES 2026/12/21
+    - forgot to increase version to 1.2
 	- added a sync delay and warning to not unplug the device written to
 
 ### CHANGES 2026/12/10
+    - version 1.1
 	- added a help window bc who reads docs anyway
 	- minor status line changes
 
 ### CHANGES 2026/12/XX
-    - initial version
+    - initial version 1.0
     - added directory sizes
     - added target directory selector
     - translated everything to English
@@ -167,11 +184,16 @@ Not built-in, you will need to do this manually:
 
 ---
 ## TODO
+    - exclude files or directories (maybe)
     - verify archives
-    - password protection
     - ASCII fallback for terminals without UTF-8; might be a real issue (not having this)
     - jump to directories by their first letter
-    - exclude files or directories (maybe)
+
+
+---
+## NOPE
+    - password protection
+      not realisticly possible with tar or pigz; use VeraCrypt containers
 
 
 ---
