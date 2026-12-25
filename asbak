@@ -35,8 +35,8 @@ import sys
 import threading
 import time
 
-
-VERSION = 1.3
+# maybe I should automate increasing the version number, lol
+VERSION = 1.4
 
 
 HOME = os.path.expanduser("~")
@@ -175,7 +175,6 @@ Run() {
 
 #Run  snap.txt           snap list
 #Run  flatpak.txt        flatpak list --app --columns=application
-#Run  brew.txt           brew list
 
 
 #---------------------------------------------------------------------------------------------------------------------
@@ -197,7 +196,6 @@ Run() {
 
 #Run  opt.txt            ls -1 /opt
 #Run  local.txt          ls -1 /usr/local/bin
-#Run  userbin.txt        ls -1 "$HOME/.local/bin" "$HOME/bin"
 
 ''' # END PAKLIST_SCRIPT
 

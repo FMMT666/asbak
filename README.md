@@ -76,6 +76,45 @@ Mark some directories with SPACE, press "a" to add them as tasks and "F5" or "s"
 The tasks are then processed from top to bottom. New ones can be added at any time.  
 In case you get lost, there's now a help window available via "h" or "?".
 
+### Package List Creator
+
+New in 1.4., an option to create lists (plain text files) of installed packages via a script.  
+With 'p', a script ```asbak_paklists.sh``` will be created in the target dir path.  
+By default, everything is commented out. Review, change and execute if necessary.  
+
+This option is only meant as a helping function, to restore your system faster.  
+It is not meant to be an auto-restore function.
+
+So far, it has
+
+  - apt
+  - dpkg
+  - pacman
+  - rpm
+  - apk
+  - xbps
+  - snap
+  - flatpak
+  - pip
+  - npm
+  - cargo
+  - gem
+  - conda
+
+and custom installation paths (names of files only)
+
+  - /usr/local
+  - /opt
+
+Notice: On some systems, like Debian or Ubuntu, the recommended way to install PyPI packages
+is apt and not pip.  
+The script, by default, has several options to liste the pip files.
+
+> Python packages might appear more than one time, in the pip list as well as in the apt list.
+
+
+## Hotkeys
+
 ### Everywhere
 
     Tab             : switch panel
@@ -104,6 +143,7 @@ In case you get lost, there's now a help window available via "h" or "?".
     J, K            : move task up or down; shift+j/k
     r               : redo task
     C               : clean up; remove all finished tasks; shift+c
+    p               : write the package list script "asbak_paklists.sh" into the target
 
 ### Restore
 
@@ -160,6 +200,11 @@ Not built-in, you will need to do this manually:
 ---
 ## NEWS
 
+### CHANGES 2026/12/25
+    - version 1.4
+    - added an option to create a script to list installed packages
+    - removed $HOME/.local/bin and brew from the list
+
 ### CHANGES 2026/12/23
     - version 1.3
     - target und prefix now also support a %HOST variable (short hostname, w/o subnets, etc.)
@@ -199,3 +244,4 @@ Not built-in, you will need to do this manually:
 ---
 Have fun  
 FMMT666(ASkr)
+
